@@ -1030,6 +1030,7 @@ private fun ConfigSection(viewModel: MainViewModel, onSaved: () -> Unit, onExit:
     var poll by remember(cfg) { mutableStateOf(cfg.pollSeconds.toString()) }
     var low by remember(cfg) { mutableStateOf(cfg.lowPercent.toString()) }
     var milestones by remember(cfg) { mutableStateOf(cfg.milestones) }
+    var importTip by remember { mutableStateOf("") }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // 顶部：退出配置
@@ -1045,10 +1046,29 @@ private fun ConfigSection(viewModel: MainViewModel, onSaved: () -> Unit, onExit:
         }
         SectionTitle("连接配置")
         Text(
-            "Token / Ticket 来自小哈智电小程序抓包；电池编号留空则自动取账号下第一块电池。",
+            "电池编号留空则自动取账号下第一块电池。若设备已 root 且哈啰 App 已登录，可一键导入凭证。",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.outline
         )
+
+        Button(
+            onClick = {
+                val (ok, msg) = viewModel.importCredentialsFromHelloBike()
+                importTip = msg
+                if (ok) {
+                    token = viewModel.config.token
+                    ticket = viewModel.config.ticket
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("🔑 从哈啰 App 导入凭证（需 root）")
+        }
+        if (importTip.isNotBlank()) {
+            Text(importTip, fontSize = 12.sp,
+                color = if (importTip.startsWith("已从")) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error)
+        }
 
         OutlinedTextField(
             batteryNo, { batteryNo = it },

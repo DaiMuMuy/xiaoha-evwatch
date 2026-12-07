@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.evwatch.xiaoha.data.credentials.HbCredentialImporter
 import com.evwatch.xiaoha.data.model.ApiException
 import com.evwatch.xiaoha.data.model.BatterySnapshot
 import com.evwatch.xiaoha.data.model.ChargeLimit
@@ -57,6 +58,10 @@ class MainViewModel(
     var settingLimit by mutableStateOf(false)
         private set
 
+    /** 从哈啰导入凭证的结果提示 */
+    var importMessage by mutableStateOf<String?>(null)
+        private set
+
     private var pollJob: Job? = null
     private val prefs = appContext.getSharedPreferences("evwatch_state", Context.MODE_PRIVATE)
 
@@ -86,7 +91,39 @@ class MainViewModel(
         }
     }
 
+    /**
+     * 从本机哈啰 App 导入 token/ticket（需 root）。
+     * 结果通过 importMessage 返回给配置页显示。
+     */
+    fun importCredentialsFromHelloBike(): Pair<Boolean, String> {
+        val result = HbCredentialImporter.import()
+        return when (result) {
+            is HbCredentialImporter.ImportResult.Success -> {
+                val c = result.credentials
+                config = config.copy(token = c.token, ticket = c.ticket)
+                viewModelScope.launch { repository.save(config) }
+                importMessage = "已从哈啰导入凭证（token/ticket），已自动保存"
+                addLog(LogType.INFO, "已从哈啰导入登录凭证")
+                true to importMessage!!
+            }
+            is HbCredentialImporter.ImportResult.Failure -> {
+                importMessage = result.message
+                addLog(LogType.ERROR, "导入凭证失败：${result.message}")
+                false to result.message
+            }
+        }
+    }
+
+    fun clearImportMessage() {
+        importMessage = null
+    }
+
     fun refresh() {
+        viewModelScope.launch { refreshOnce() }
+    }
+
+    /** 执行一次刷新并挂起直到完成；轮询循环直接调用它，避免请求叠加 */
+    private suspend fun refreshOnce() {
         val cfg = config
         if (!cfg.isConfigured) {
             error = "请先填写 Token 和 Ticket"
@@ -94,25 +131,23 @@ class MainViewModel(
         }
         loading = true
         error = null
-        viewModelScope.launch {
-            try {
-                val snap = api.snapshot(cfg)
-                snapshot = snap
-                addLog(LogType.CLOUD, "请求云端: batteryInfo.status (电池:${snap.batteryNo})")
-                addLog(LogType.CLOUD_OK, "响应成功: HTTP 200 OK | code:0")
-                addLog(LogType.TELEMETRY, formatSnapshot(snap))
-                loadChargeLimit()
-                evaluateAlerts(snap)
-            } catch (e: ApiException) {
-                error = if (e.isLoginExpired) "登录信息已失效（code=103），请重新抓包更新 Token / Ticket"
-                else "接口错误：${e.message}"
-                addLog(LogType.ERROR, error!!)
-            } catch (e: Exception) {
-                error = "请求失败：${e.message}"
-                addLog(LogType.ERROR, error!!)
-            } finally {
-                loading = false
-            }
+        try {
+            val snap = api.snapshot(cfg)
+            snapshot = snap
+            addLog(LogType.CLOUD, "请求云端: batteryInfo.status (电池:${snap.batteryNo})")
+            addLog(LogType.CLOUD_OK, "响应成功: HTTP 200 OK | code:0")
+            addLog(LogType.TELEMETRY, formatSnapshot(snap))
+            loadChargeLimit()
+            evaluateAlerts(snap)
+        } catch (e: ApiException) {
+            error = if (e.isLoginExpired) "登录信息已失效（code=103），请重新抓包更新 Token / Ticket"
+            else "接口错误：${e.message}"
+            addLog(LogType.ERROR, error!!)
+        } catch (e: Exception) {
+            error = "请求失败：${e.message}"
+            addLog(LogType.ERROR, error!!)
+        } finally {
+            loading = false
         }
     }
 
@@ -121,7 +156,7 @@ class MainViewModel(
         running = true
         pollJob = viewModelScope.launch {
             while (isActive) {
-                refresh()
+                refreshOnce()
                 val wait = (config.pollSeconds.coerceIn(20, 3600)) * 1000L
                 delay(wait)
             }
@@ -214,11 +249,19 @@ class MainViewModel(
 
         val messages = mutableListOf<String>()
 
+        // 首次观测到已在充电（App 启动前就开始）：只记录起点，不重复报"开始充电"
+        if (!hasPrev && snap.charging) {
+            prefs.edit().putLong("charge_start", System.currentTimeMillis()).apply()
+        }
+
         if (hasPrev && prevCharging != snap.charging) {
             if (snap.charging) {
                 messages += "【电池开始充电】电池 ${snap.batteryNo} 当前 ${soc ?: "-"}%"
-                // 新的充电周期：清空里程碑记录
-                prefs.edit().putString("fired_milestones", "").apply()
+                // 新的充电周期：记录起点并清空里程碑记录
+                prefs.edit()
+                    .putLong("charge_start", System.currentTimeMillis())
+                    .putString("fired_milestones", "")
+                    .apply()
             } else {
                 val mins = prefs.getLong("charge_start", 0L).let {
                     if (it > 0) ((System.currentTimeMillis() - it) / 60000L) else null
@@ -230,7 +273,6 @@ class MainViewModel(
                 prefs.edit().putString("fired_low", "").apply()
             }
         }
-        if (snap.charging) prefs.edit().putLong("charge_start", System.currentTimeMillis()).apply()
 
         if (soc != null) {
             // 里程碑

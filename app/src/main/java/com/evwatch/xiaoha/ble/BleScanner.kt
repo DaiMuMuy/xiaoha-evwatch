@@ -15,7 +15,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.LinkedHashMap
-import java.util.regex.Pattern
 
 /**
  * 本地蓝牙读电量（移植自 battery-gauge）
@@ -33,16 +32,26 @@ object BleScanner {
         val seenMs: Long
     )
 
-    private val PATTERN: Pattern = Pattern.compile("^(HBB[0-9]+)SOC([0-9]{3})$")
+    /** 设备超过该时长未再广播则视为离开，从列表剔除 */
+    private const val STALE_MS = 30_000L
 
-    /** 解析设备名；不符合格式返回 null */
+    /**
+     * 解析设备名，与哈啰官方逻辑对齐：
+     * name.toLowerCase().indexOf("soc") → substring(idx+3) → parseInt
+     * 即广播名含 "socNNN"，电量藏在名字里；前缀（如 HBB+编号）作为设备 ID。
+     * 官方用 contains 忽略大小写匹配电池 ID、indexOf("soc") 找分隔符，
+     * 这里同样先 toLowerCase 再找 soc，兼容大小写与前后缀。
+     */
     fun parseName(name: String?): Reading? {
         if (name == null) return null
-        val m = PATTERN.matcher(name)
-        if (!m.matches()) return null
-        val percent = m.group(2).toInt()
-        if (percent > 100) return null
-        return Reading(m.group(1), percent, 0, 0)
+        val lower = name.lowercase(java.util.Locale.ROOT)
+        val idx = lower.indexOf("soc")
+        if (idx < 0) return null
+        val digits = lower.substring(idx + 3)
+        val percent = digits.toIntOrNull() ?: return null
+        if (percent < 0 || percent > 100) return null
+        val id = name.substring(0, idx).takeIf { it.isNotBlank() } ?: return null
+        return Reading(id, percent, 0, 0)
     }
 
     private val _state = MutableStateFlow(BleState())
@@ -86,6 +95,14 @@ object BleScanner {
     }
 
     private fun emit() {
+        // 剔除超过 STALE_MS 未再广播的设备（电池离开覆盖范围）
+        val now = System.currentTimeMillis()
+        val stale = found.filter { now - it.value.seenMs > STALE_MS }.map { it.key }
+        stale.forEach { found.remove(it) }
+        if (selectedId in stale) {
+            selectedId = found.keys.firstOrNull().orEmpty()
+            lastSeenMs = found[selectedId]?.seenMs ?: 0
+        }
         val s = _state.value
         val list = found.values.toList()
         val sel = if (selectedId.isNotEmpty()) found[selectedId] else null
